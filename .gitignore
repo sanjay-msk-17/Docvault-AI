@@ -1,0 +1,27 @@
+# Virtual Environment
+venv/
+.venv/
+env/
+
+# Python Cache & Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment Variables & Secrets
+.env
+*.env
+.streamlit/secrets.toml
+
+# Local Vector Database & Sensitive User Data
+chroma_db/
+data/
+*.pdf
+chat_history.json
+indexed_files.json
+
+# IDE & OS Files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
