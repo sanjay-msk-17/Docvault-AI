@@ -6,6 +6,13 @@ from config import DATA_DIR, LLM_MODEL, EMBED_MODEL, CHROMA_DIR
 from document_loader import load_and_split_pdf
 from vector_store import add_documents_to_store, clear_vector_store, get_retriever
 from rag_pipeline import stream_rag_tokens
+from voice_utils import (
+    DEFAULT_SPEECH_RATE,
+    compute_audio_cache_key,
+    format_voice_label,
+    get_available_voices,
+    synthesize_speech_wav,
+)
 
 # File paths for persistent storage
 CHAT_HISTORY_FILE = DATA_DIR / "chat_history.json"
@@ -37,6 +44,24 @@ def save_persisted_data(messages, indexed_files):
             json.dump(list(set(indexed_files)), f, indent=2, ensure_ascii=False)
     except Exception as e:
         pass
+
+
+@st.cache_data(show_spinner=False)
+def load_system_voices():
+    """Cache available offline OS voices for the sidebar selector."""
+    return get_available_voices()
+
+
+def get_message_audio(msg_idx: int, content: str, voice_id: str | None, rate: int):
+    """Return cached WAV bytes for a message or synthesize them offline."""
+    cache_key = compute_audio_cache_key(msg_idx, content, voice_id, rate)
+    cached = st.session_state.audio_cache.get(cache_key)
+    if cached is not None:
+        return cached, None
+    wav_bytes, err = synthesize_speech_wav(content, voice_id=voice_id, rate=rate)
+    if wav_bytes is not None:
+        st.session_state.audio_cache[cache_key] = wav_bytes
+    return wav_bytes, err
 
 def generate_chat_export(messages):
     """Generates a clean Markdown export of the entire conversation."""
@@ -153,6 +178,15 @@ if "messages" not in st.session_state:
 if "indexed_files" not in st.session_state:
     st.session_state.indexed_files = persisted_files
 
+if "audio_cache" not in st.session_state:
+    st.session_state.audio_cache = {}
+
+if "active_audio_idx" not in st.session_state:
+    st.session_state.active_audio_idx = None
+
+if "autoplay_audio" not in st.session_state:
+    st.session_state.autoplay_audio = False
+
 # 4. Sidebar: Control Panel
 with st.sidebar:
     st.markdown("### ⚙️ System Control")
@@ -224,6 +258,35 @@ with st.sidebar:
         )
 
     st.markdown("---")
+    st.markdown("#### 🎙️ Voice Assistant")
+    auto_speak = st.toggle(
+        "🔊 Auto-Speak New Answers",
+        value=True,
+        help="Automatically read each new AI answer aloud once it finishes generating."
+    )
+
+    voices = load_system_voices()
+    selected_voice_id = None
+    if voices:
+        voice_options = {format_voice_label(v["name"]): v["id"] for v in voices}
+        selected_voice_label = st.selectbox(
+            "🗣️ Voice",
+            options=list(voice_options.keys()),
+            index=0,
+        )
+        selected_voice_id = voice_options[selected_voice_label]
+    else:
+        st.caption("No offline system voices detected.")
+
+    speech_rate = st.slider(
+        "⚡ Speech Speed (WPM)",
+        min_value=120,
+        max_value=260,
+        value=DEFAULT_SPEECH_RATE,
+        step=15,
+    )
+
+    st.markdown("---")
 
     # Conversation Export Button
     if st.session_state.messages:
@@ -241,6 +304,9 @@ with st.sidebar:
         clear_vector_store()
         st.session_state.messages = []
         st.session_state.indexed_files = []
+        st.session_state.audio_cache = {}
+        st.session_state.active_audio_idx = None
+        st.session_state.autoplay_audio = False
         save_persisted_data([], [])
         st.success("Vector database, chat history, and index wiped clean.")
         st.rerun()
@@ -257,6 +323,7 @@ st.markdown("""
     <span class="badge badge-pink">📐 Nomic Embeddings (8k context)</span>
     <span class="badge badge-emerald">🔒 100% Local & Offline</span>
     <span class="badge badge-amber">🛡️ Grounded Citations</span>
+    <span class="badge badge-indigo">🎙️ Offline Voice Readout</span>
 </div>
 """, unsafe_allow_html=True)
 
@@ -279,17 +346,45 @@ for i, message in enumerate(st.session_state.messages):
                     </div>
                     """, unsafe_allow_html=True)
         
-        # Download button for individual assistant answers
+        # Speak & Download buttons for individual assistant answers
         if message["role"] == "assistant":
-            col1, col2 = st.columns([0.82, 0.18])
+            col1, col2, col3 = st.columns([0.64, 0.18, 0.18])
             with col2:
+                if st.button(
+                    "🔊 Speak",
+                    key=f"speak_msg_{i}",
+                    use_container_width=True,
+                    help="Read this answer aloud"
+                ):
+                    st.session_state.active_audio_idx = i
+                    st.session_state.autoplay_audio = True
+            with col3:
                 st.download_button(
-                    label="💾 Download Answer",
+                    label="💾 Download",
                     data=message["content"],
                     file_name=f"docvault_answer_{i+1}.txt",
                     mime="text/plain",
-                    key=f"dl_msg_{i}"
+                    key=f"dl_msg_{i}",
+                    use_container_width=True
                 )
+
+            if st.session_state.active_audio_idx == i:
+                should_autoplay = st.session_state.autoplay_audio
+                st.session_state.autoplay_audio = False
+                with st.spinner("Generating voice audio..."):
+                    wav_bytes, tts_err = get_message_audio(
+                        i, message["content"], selected_voice_id, speech_rate
+                    )
+                if wav_bytes:
+                    audio_col, stop_col = st.columns([0.9, 0.1])
+                    with audio_col:
+                        st.audio(wav_bytes, format="audio/wav", autoplay=should_autoplay)
+                    with stop_col:
+                        if st.button("✖", key=f"close_audio_{i}", help="Hide voice player", use_container_width=True):
+                            st.session_state.active_audio_idx = None
+                            st.rerun()
+                elif tts_err:
+                    st.warning(f"Voice playback unavailable: {tts_err}")
 
 # 7. Active Scope Indicator & User Input
 if selected_scope != "All Documents":
@@ -347,5 +442,11 @@ if prompt := st.chat_input(f"Ask a question ({'all documents' if selected_scope 
             "content": response_text,
             "citations": citations
         })
+        new_msg_idx = len(st.session_state.messages) - 1
+        if auto_speak and response_text.strip():
+            with st.spinner("Preparing voice playback..."):
+                get_message_audio(new_msg_idx, response_text, selected_voice_id, speech_rate)
+            st.session_state.active_audio_idx = new_msg_idx
+            st.session_state.autoplay_audio = True
         save_persisted_data(st.session_state.messages, st.session_state.indexed_files)
         st.rerun()
